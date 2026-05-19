@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Straßenlaternen Tracker</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+</head>
+<body class="bg-gray-900 text-gray-100 font-sans min-h-screen flex flex-col">
+
+    <!-- HTTPS Warnung (Wird nur angezeigt, wenn nicht sicher geladen) -->
+    <div id="secure-warning" class="hidden bg-red-600 text-white p-4 text-center text-sm font-bold z-50">
+        ⚠️ Achtung: Kamera und GPS erfordern eine sichere Verbindung (HTTPS) oder müssen über 'localhost' geladen werden. Mobile Browser blockieren den Zugriff sonst komplett!
+    </div>
+
+    <header class="bg-gray-800 p-4 shadow-md">
+        <h1 class="text-xl font-bold text-center text-blue-400">Straßenlaternen Tracker</h1>
+        <div class="grid grid-cols-2 md:grid-cols-4 gap-2 mt-2 text-xs text-center">
+            <div class="bg-gray-700 p-2 rounded">Modell: <span id="status-model" class="text-yellow-400 font-semibold">Lade...</span></div>
+            <div class="bg-gray-700 p-2 rounded">Kamera: <span id="status-cam" class="text-red-400 font-semibold">Inaktiv</span></div>
+            <div class="bg-gray-700 p-2 rounded">GPS: <span id="status-gps" class="text-red-400 font-semibold">Suche...</span></div>
+            <div class="bg-gray-700 p-2 rounded">Gezählt: <span id="counter" class="text-green-400 font-bold text-sm">0</span></div>
+        </div>
+    </header>
+
+    <main class="flex-1 flex flex-col md:flex-row p-4 gap-4 overflow-hidden">
+        <div class="flex-1 flex flex-col items-center bg-gray-800 p-3 rounded-lg relative">
+            <h2 class="text-sm font-semibold mb-2 self-start">Live-Kamera & Tracking-Zone</h2>
+            
+            <!-- Expliziter Berechtigungs-Button für Benutzer -->
+            <div id="permission-prompt" class="absolute inset-0 bg-gray-800 bg-opacity-95 flex flex-col items-center justify-center p-4 text-center z-20">
+                <p class="mb-4 text-sm max-w-xs">Um die Kamera und das GPS zu nutzen, müssen Sie die Berechtigungen erteilen.</p>
+                <button id="btn-request-permissions" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-6 rounded-lg text-sm shadow-lg">
+                    Kamera & GPS aktivieren
+                </button>
+            </div>
+
+            <div class="relative w-full max-w-md aspect-video bg-black rounded overflow-hidden">
+                <video id="video" autoplay playsinline muted class="hidden"></video>
+                <canvas id="canvas" class="w-full h-full object-cover"></canvas>
+            </div>
+            <div class="flex gap-2 mt-3 w-full max-w-md">
+                <button id="btn-start" class="flex-1 bg-green-600 hover:bg-green-700 text-white font-bold py-2 px-4 rounded disabled:opacity-50" disabled>Start</button>
+                <button id="btn-stop" class="flex-1 bg-red-600 hover:bg-red-700 text-white font-bold py-2 px-4 rounded" disabled>Stop</button>
+                <button id="btn-export" class="bg-blue-600 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded">Export (JSON)</button>
+            </div>
+        </div>
+
+        <div class="flex-1 flex flex-col bg-gray-800 p-3 rounded-lg h-96 md:h-auto">
+            <h2 class="text-sm font-semibold mb-2">Erfasste Objekte auf der Karte</h2>
+            <div id="map" class="flex-1 w-full rounded z-10"></div>
+        </div>
+    </main>
+
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const btnStart = document.getElementById('btn-start');
+        const btnStop = document.getElementById('btn-stop');
+        const btnExport = document.getElementById('btn-export');
+        const btnRequest = document.getElementById('btn-request-permissions');
+        const permissionPrompt = document.getElementById('permission-prompt');
+        const counterEl = document.getElementById('counter');
+
+        let model = null;
+        let map = null;
+        let trackingActive = false;
+        let currentGPS = null;
+        let watchId = null;
+        let trackedObjects = [];
+        let nextObjectId = 1;
+        let capturedPoints = [];
+
+        // Prüfe HTTPS-Voraussetzung
+        if (!window.isSecureContext && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
+            document.getElementById('secure-warning').classList.remove('hidden');
+        }
+
+        function initMap() {
+            map = L.map('map').setView([51.1657, 10.4515], 6);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '&copy; OpenStreetMap'
+            }).addTo(map);
+        }
+
+        // GPS Berechtigung anfragen & Tracking starten
+        function requestGPS() {
+            return new Promise((resolve, reject) => {
+                if ("geolocation" in navigator) {
+                    navigator.geolocation.getCurrentPosition(
+                        (position) => {
+                            currentGPS = {
+                                lat: position.coords.latitude,
+                                lng: position.coords.longitude,
+                                accuracy: position.coords.accuracy
+                            };
+                            document.getElementById('status-gps').innerText = "Bereit";
+                            document.getElementById('status-gps').className = "text-green-400 font-semibold";
+                            
+                            // Kontinuierliches Tracking im Hintergrund starten
+                            watchId = navigator.geolocation.watchPosition(
+                                (pos) => {
+                                    currentGPS = {
+                                        lat: pos.coords.latitude,
+                                        lng: pos.coords.longitude,
+                                        accuracy: pos.coords.accuracy
+                                    };
+                                },
+                                (err) => console.warn(err),
+                                { enableHighAccuracy: true }
+                            );
+                            resolve(true);
+                        },
+                        (error) => {
+                            console.error("GPS verweigert:", error);
+                            document.getElementById('status-gps').innerText = "Verweigert";
+                            reject(error);
+                        },
+                        { enableHighAccuracy: true, timeout: 8000 }
+                    );
+                } else {
+                    document.getElementById('status-gps').innerText = "Nicht unterstützt";
+                    reject(new Error("Kein GPS Support"));
+                }
+            });
+        }
+
+        // Kamera Berechtigung anfragen
+        async function requestCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } },
+                    audio: false
+                });
+                video.srcObject = stream;
+                document.getElementById('status-cam').innerText = "Bereit";
+                document.getElementById('status-cam').className = "text-green-400 font-semibold";
+                return true;
+            } catch (err) {
+                console.error("Kamerazugriff verweigert:", err);
+                document.getElementById('status-cam').innerText = "Verweigert";
+                throw err;
+            }
+        }
+
+        // Expliziter Button für den Nutzer, um die Berechtigungsdialoge zu erzwingen
+        btnRequest.addEventListener('click', async () => {
+            btnRequest.disabled = true;
+            btnRequest.innerText = "Frage an...";
+            try {
+                // Kamera und GPS parallel oder nacheinander anfragen
+                await requestCamera();
+                await requestGPS();
+                
+                // Overlay ausblenden, wenn erfolgreich
+                permissionPrompt.classList.add('hidden');
+                if (model) btnStart.disabled = false;
+            } catch (err) {
+                alert("Bitte erlauben Sie den Kamera- und GPS-Zugriff in den Browsereinstellungen der Website!");
+                btnRequest.disabled = false;
+                btnRequest.innerText = "Erneut versuchen";
+            }
+        });
+
+        async function loadModel() {
+            try {
+                model = await cocoSsd.load();
+                document.getElementById('status-model').innerText = "Bereit";
+                document.getElementById('status-model').className = "text-green-400 font-semibold";
+                if (permissionPrompt.classList.contains('hidden')) {
+                    btnStart.disabled = false;
+                }
+            } catch (err) {
+                console.error("Modellfehler:", err);
+                document.getElementById('status-model').innerText = "Fehler";
+            }
+        }
+
+        function updateTracking(predictions) {
+            const targets = predictions.filter(p => ['traffic light', 'stop sign'].includes(p.class));
+            let currentFrameTracks = [];
+
+            for (let det of targets) {
+                const [x, y, w, h] = det.bbox;
+                const cx = x + w / 2;
+                const cy = y + h / 2;
+
+                let bestMatch = null;
+                let minDistance = 80;
+
+                for (let track of trackedObjects) {
+                    const dx = cx - track.centroid[0];
+                    const dy = cy - track.centroid[1];
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+                    if (dist < minDistance) {
+                        minDistance = dist;
+                        bestMatch = track;
+                    }
+                }
+
+                if (bestMatch) {
+                    bestMatch.bbox = det.bbox;
+                    bestMatch.centroid = [cx, cy];
+                    bestMatch.framesSinceSeen = 0;
+                    currentFrameTracks.push(bestMatch);
+                    trackedObjects = trackedObjects.filter(t => t.id !== bestMatch.id);
+                } else {
+                    currentFrameTracks.push({
+                        id: nextObjectId++,
+                        class: det.class,
+                        bbox: det.bbox,
+                        centroid: [cx, cy],
+                        counted: false,
+                        framesSinceSeen: 0
+                    });
+                }
+            }
+
+            for (let oldTrack of trackedObjects) {
+                oldTrack.framesSinceSeen++;
+                if (oldTrack.framesSinceSeen < 10) { 
+                    currentFrameTracks.push(oldTrack);
+                }
+            }
+
+            trackedObjects = currentFrameTracks;
+
+            const triggerZoneTop = canvas.height * 0.35;
+            const triggerZoneBottom = canvas.height * 0.65;
+
+            for (let track of trackedObjects) {
+                if (!track.counted) {
+                    const cy = track.centroid[1];
+                    if (cy >= triggerZoneTop && cy <= triggerZoneBottom) {
+                        track.counted = true;
+                        triggerCapture(track);
+                    }
+                }
+            }
+        }
+
+        function triggerCapture(track) {
+            const tempCanvas = document.createElement('canvas');
+            tempCanvas.width = canvas.width;
+            tempCanvas.height = canvas.height;
+            const tempCtx = tempCanvas.getContext('2d');
+            tempCtx.drawImage(canvas, 0, 0);
+            const imgDataUrl = tempCanvas.toDataURL('image/jpeg', 0.8);
+
+            const lat = currentGPS ? currentGPS.lat : 51.1657;
+            const lng = currentGPS ? currentGPS.lng : 10.4515;
+
+            const newPoint = {
+                id: track.id,
+                lat: lat,
+                lng: lng,
+                time: new Date().toLocaleTimeString(),
+                image: imgDataUrl
+            };
+
+            capturedPoints.push(newPoint);
+            counterEl.innerText = capturedPoints.length;
+
+            const marker = L.marker([lat, lng]).addTo(map);
+            marker.bindPopup(`
+                <div class="text-xs text-black">
+                    <b>Laterne #${track.id}</b><br>
+                    Zeit: ${newPoint.time}<br>
+                    Lat: ${lat.toFixed(5)}, Lng: ${lng.toFixed(5)}<br>
+                    <img src="${imgDataUrl}" class="w-32 h-auto mt-1 rounded shadow" />
+                </div>
+            `);
+
+            map.panTo([lat, lng]);
+        }
+
+        async function detectionLoop() {
+            if (!trackingActive) return;
+
+            if (canvas.width !== video.videoWidth) {
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+            }
+
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+            const predictions = await model.detect(video);
+            updateTracking(predictions);
+            drawOverlays();
+
+            requestAnimationFrame(detectionLoop);
+        }
+
+        function drawOverlays() {
+            ctx.strokeStyle = "rgba(59, 130, 246, 0.5)";
+            ctx.lineWidth = 3;
+            ctx.setLineDash([5, 5]);
+            
+            const topY = canvas.height * 0.35;
+            const bottomY = canvas.height * 0.65;
+            
+            ctx.beginPath();
+            ctx.moveTo(0, topY); ctx.lineTo(canvas.width, topY);
+            ctx.moveTo(0, bottomY); ctx.lineTo(canvas.width, bottomY);
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            ctx.fillStyle = "rgba(59, 130, 246, 0.8)";
+            ctx.font = "12px sans-serif";
+            ctx.fillText("Erfassungszone (Foto-Auslöser)", 10, topY - 5);
+
+            for (let track of trackedObjects) {
+                const [x, y, w, h] = track.bbox;
+                ctx.strokeStyle = track.counted ? "#10B981" : "#F59E0B"; 
+                ctx.lineWidth = 2;
+                ctx.strokeRect(x, y, w, h);
+
+                ctx.fillStyle = track.counted ? "#10B981" : "#F59E0B";
+                ctx.font = "14px sans-serif";
+                ctx.fillText(`ID: ${track.id} ${track.counted ? '(Gezählt)' : ''}`, x, y > 15 ? y - 5 : y + 15);
+            }
+        }
+
+        btnStart.addEventListener('click', () => {
+            trackingActive = true;
+            btnStart.disabled = true;
+            btnStop.disabled = false;
+            detectionLoop();
+        });
+
+        btnStop.addEventListener('click', () => {
+            trackingActive = false;
+            btnStart.disabled = false;
+            btnStop.disabled = true;
+        });
+
+        btnExport.addEventListener('click', () => {
+            const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(capturedPoints, null, 2));
+            const downloadAnchor = document.createElement('a');
+            downloadAnchor.setAttribute("href", dataStr);
+            downloadAnchor.setAttribute("download", "erfasste_laternen.json");
+            document.body.appendChild(downloadAnchor);
+            downloadAnchor.click();
+            downloadAnchor.remove();
+        });
+
+        window.onload = () => {
+            initMap();
+            loadModel();
+        };
+    </script>
+</body>
+</html>
